@@ -1,10 +1,19 @@
 """Affine depth registration, GT-supported distributions, and masked surface loss."""
 
+import math
+
 import torch
 from torch.nn import functional as F
+
 from .model import units, best_index, loss
 
 GRAD_WEIGHT = 5.0
+NORMAL_WEIGHT = 0.5
+NORMAL_MAX_ANGLE = 85.0
+NORMAL_BAND_RADIUS = 2
+NORMAL_SCALES = 3
+NORMAL_MIN_PIXELS = 16
+WIDTH = 0.008
 
 
 def bounds(logz, ok, k):
@@ -51,6 +60,12 @@ def affine(src, dst, valid):
         [scale, shift, before, torch.where(accept, after, before), v.sum().float()]
     )
     return scale, shift, metrics
+
+
+def log_depth_pair(z):
+    """Keep sub-fp16 log-depth differences in two fp16 channels."""
+    hi = z.half()
+    return hi, (z - hi.float()).half()
 
 
 @torch.no_grad()
@@ -140,30 +155,33 @@ def original_labels(base, x, mix, decoded, gt, n):
             m.clamp(-4.0, 4.0),
             p,
             (sigma / unit).clamp(0.002, 2.0),
+            # Keep channel 14 and its stats. The objective no longer uses it.
             (flat & mask).float(),
         ],
         1,
+    ).half()
+    # Form the normal target before rounding the anchor to fp16.
+    truth = z + y * unit
+    label = torch.cat(
+        [label, *log_depth_pair(z), *log_depth_pair(truth), mask.half()], 1
     )
-    return label.half(), torch.cat(
+    return label, torch.cat(
         [stats, gstat, mask.float().mean()[None], (flat & mask).float().mean()[None]]
     )
 
 
-def gradient(residual, mask, steps=(1, 2, 4)):
+def gradient(residual, scales):
     # L1 of horizontal and vertical finite differences of the log-Z error.
     result = []
-    for step in steps:
-        t = residual[:, :, ::step, ::step]
-        valid = mask[:, :, ::step, ::step]
-        dx = valid[:, :, :, 1:] & valid[:, :, :, :-1]
-        dy = valid[:, :, 1:, :] & valid[:, :, :-1, :]
-        err = (t.diff(dim=3).abs() * dx).sum() + (t.diff(dim=2).abs() * dy).sum()
+    for st, cx, cy, band in scales:
+        t = residual[:, :, ::st, ::st]
+        ok = ~band
+        dx = cx & ok[:, :, :, :-1] & ok[:, :, :, 1:]
+        dy = cy & ok[:, :, :-1, :] & ok[:, :, 1:, :]
+        err = torch.where(dx, t.diff(dim=3), 0.0).abs().sum()
+        err = err + torch.where(dy, t.diff(dim=2), 0.0).abs().sum()
         result.append(err / (dx.sum() + dy.sum()).clamp_min(1))
     return torch.stack(result).mean()
-
-
-WIDTH = 0.008
-NORMAL_WEIGHT = 0.1
 
 
 def correction(delta):
@@ -171,72 +189,174 @@ def correction(delta):
     return delta * (1.0 - 0.9 / (1.0 + (delta / WIDTH).square()))
 
 
-@torch.no_grad()
-def labels(base, x, mix, decoded, gt, n):
-    target, stats = original_labels(base, x, mix, decoded, gt, n)
-    z = base["depth"][0, ..., 0][:, None].float().log()
-    h, w = z.shape[-2:]
+def camera_parameters(base, K=None):
+    """Per-frame float32 (fx, fy, cx, cy) in clip-grid pixels."""
+    depth = base["depth"]
+    n, h, w = depth.shape[1:4]
+    if K is not None:
+        K = torch.as_tensor(K, device=depth.device, dtype=torch.float32)
+        if K.shape == (3, 3):
+            K = K.expand(n, -1, -1)
+        if K.shape != (n, 3, 3):
+            raise ValueError("Expected K with shape [3,3] or [N,3,3]")
+        return torch.stack(
+            [K[:, 0, 0], K[:, 1, 1], K[:, 0, 2], K[:, 1, 2]], 1
+        )
     if "focal_px" in base:
-        focal = base["focal_px"].reshape(1, 1).expand(len(z), 2).half()
+        fx = fy = base["focal_px"].float().reshape(1).expand(n)
     else:
         # Both camera encodings end in vertical and horizontal FOV in radians.
         vertical, horizontal = base["pose_enc"][0, :, 7:9].float().unbind(-1)
         fx = (w / 2) / torch.tan(horizontal / 2)
         fy = (h / 2) / torch.tan(vertical / 2)
-        focal = torch.stack([fx, fy], 1).half()
-    # Keep sub-fp16 depth differences for the derivative. Omega uses (W/2,H/2).
-    hi = z.half()
-    lo = (z - hi.float()).half()
-    f = focal[:, :, None, None].expand(-1, -1, h, w)
-    return torch.cat([target, hi, lo, f], 1), stats
-
-
-def normals(logz, focal, s=2):
-    """Exact cross product direction of backprojected +/-s pixel chords."""
-    h, w = logz.shape[-2:]
-    u = (
-        torch.arange(s, w - s, device=logz.device, dtype=logz.dtype)[
-            None, None, None, :
-        ]
-        - w / 2
+    return torch.stack(
+        [fx, fy, torch.full_like(fx, w / 2), torch.full_like(fy, h / 2)], 1
     )
-    v = (
-        torch.arange(s, h - s, device=logz.device, dtype=logz.dtype)[
-            None, None, :, None
-        ]
-        - h / 2
+
+
+@torch.no_grad()
+def labels(base, x, mix, decoded, gt, n, K=None):
+    target, stats = original_labels(base, x, mix, decoded, gt, n)
+    return target, stats, camera_parameters(base, K)
+
+
+def camera_rays(camera, h, w):
+    """Camera-frame rays with Z = 1 at integer pixel centers, [N,3,H,W]."""
+    fx, fy, cx, cy = camera.float()[:, :, None, None].unbind(1)
+    u = torch.arange(w, device=camera.device, dtype=torch.float32)
+    v = torch.arange(h, device=camera.device, dtype=torch.float32)[:, None]
+    x, y = torch.broadcast_tensors((u - cx) / fx, (v - cy) / fy)
+    return torch.stack([x, y, torch.ones_like(x)], 1)
+
+
+def pair_continuity(depth, valid, rays):
+    """Horizontal and vertical pairs continuous relative to their mean ray."""
+    pts = depth * rays
+    unit = F.normalize(rays, dim=1, eps=1.0e-12)
+    threshold = math.tan(math.radians(NORMAL_MAX_ANGLE))
+
+    def continuous(dim):
+        size = depth.size(dim) - 1
+
+        def pair(t):
+            return t.narrow(dim, 0, size), t.narrow(dim, 1, size)
+
+        pi, pj = pair(pts)
+        ui, uj = pair(unit)
+        vi, vj = pair(valid)
+        d = pj - pi
+        r = F.normalize(ui + uj, dim=1, eps=1.0e-12)
+        along = (d * r).sum(1, keepdim=True)
+        perp = (d - along * r).norm(dim=1, keepdim=True)
+        return vi & vj & (along.abs() <= threshold * perp)
+
+    return continuous(3), continuous(2)
+
+
+def edge_band(cont_x, cont_y, valid):
+    """Dilate both endpoints of each edge that touches a valid pixel."""
+    edge_x = ~cont_x & (valid[:, :, :, :-1] | valid[:, :, :, 1:])
+    edge_y = ~cont_y & (valid[:, :, :-1, :] | valid[:, :, 1:, :])
+    edge = torch.zeros_like(valid)
+    edge[:, :, :, :-1] |= edge_x
+    edge[:, :, :, 1:] |= edge_x
+    edge[:, :, :-1, :] |= edge_y
+    edge[:, :, 1:, :] |= edge_y
+    radius = NORMAL_BAND_RADIUS
+    return F.max_pool2d(edge.float(), 2 * radius + 1, 1, radius) > 0.5
+
+
+def surface_geometry(truth, mask, camera):
+    """Share truth depth, rays, pair continuity and one band across both losses."""
+    with torch.autocast(device_type=truth.device.type, enabled=False):
+        gt = truth.float().exp()
+        valid = mask.bool() & torch.isfinite(gt) & (gt > 0)
+        gt = torch.where(valid, gt, 1.0)
+        rays = camera_rays(camera, *gt.shape[-2:])
+        cont_x, cont_y = pair_continuity(gt, valid, rays)
+        band = edge_band(cont_x, cont_y, valid)
+
+        # Keep all three strides, including those with no gradient pairs.
+        scales = [(1, cont_x, cont_y, band)]
+        for s in range(1, NORMAL_SCALES):
+            st = 2 ** s
+            gd = gt[:, :, ::st, ::st]
+            ry = rays[:, :, ::st, ::st]
+            cx, cy = pair_continuity(gd, valid[:, :, ::st, ::st], ry)
+            scales.append((st, cx, cy, band[:, :, ::st, ::st]))
+        return gt, rays, scales
+
+
+def normal_mask(cont_x, cont_y, band):
+    """Continuous forward-difference triangles outside the full-resolution band."""
+    ok = ~band
+    return (
+        cont_x[:, :, :-1, :]
+        & cont_y[:, :, :, :-1]
+        & ok[:, :, :-1, :-1]
+        & ok[:, :, :-1, 1:]
+        & ok[:, :, 1:, :-1]
     )
-    dx = torch.tanh(0.5 * (logz[:, :, s:-s, 2 * s :] - logz[:, :, s:-s, : -2 * s])) / s
-    dy = torch.tanh(0.5 * (logz[:, :, 2 * s :, s:-s] - logz[:, :, : -2 * s, s:-s])) / s
-    fx, fy = focal.split(1, dim=1)
-    xyz = torch.cat([-fx * dx, -fy * dy, 1.0 + u * dx + v * dy], dim=1)
-    return F.normalize(xyz, dim=1)
 
 
-def normal_loss(pred, truth, mask, focal, s=2):
-    good = (
-        mask[:, :, s:-s, s:-s]
-        & mask[:, :, s:-s, 2 * s :]
-        & mask[:, :, s:-s, : -2 * s]
-        & mask[:, :, 2 * s :, s:-s]
-        & mask[:, :, : -2 * s, s:-s]
-    )
-    a, b = normals(pred, focal, s), normals(truth, focal, s)
-    dist = 0.5 * (a - b).square().sum(1, keepdim=True)
-    return (dist * good).sum() / good.sum().clamp_min(1)
+def normals(pts):
+    """Unit normals from forward differences of backprojected points."""
+    c = pts[:, :, :-1, :-1]
+    right = pts[:, :, :-1, 1:] - c
+    down = pts[:, :, 1:, :-1] - c
+    return F.normalize(torch.cross(right, down, dim=1), dim=1, eps=1.0e-12)
 
 
-def objective(out, target, x):
+def normal_loss(pred, truth, mask, camera):
+    """Multi-scale 1 - cos on log depths with shared camera rays."""
+    return _normal_loss(pred, *surface_geometry(truth, mask, camera))
+
+
+def _normal_loss(pred, gt, rays, scales):
+    with torch.autocast(device_type=pred.device.type, enabled=False):
+        pred = pred.float()
+
+        # A differentiable zero even if every prediction is invalid.
+        total = pred[:0].sum()
+        count = 0
+        for st, cx, cy, band in scales:
+            gd = gt[:, :, ::st, ::st]
+            if min(gd.shape[-2:]) < 2:
+                break
+            ry = rays[:, :, ::st, ::st]
+            good = normal_mask(cx, cy, band)
+            n = int(good.sum())
+            if n < NORMAL_MIN_PIXELS:
+                continue
+
+            # Exclude unused vertices before exp and cross-product backward.
+            used = torch.zeros_like(gd, dtype=torch.bool)
+            used[:, :, :-1, :-1] |= good
+            used[:, :, :-1, 1:] |= good
+            used[:, :, 1:, :-1] |= good
+            pd = torch.where(used, pred[:, :, ::st, ::st], 0.0).exp()
+            safe_gd = torch.where(used, gd, 1.0)
+            a = normals(pd * ry)
+            b = normals(safe_gd * ry)
+            cos = (a * b).sum(1, keepdim=True).clamp(-1.0, 1.0)
+            err = torch.where(good, 1.0 - cos, 0.0)
+            total = total + err.sum() / n
+            count += 1
+        return total / max(count, 1)
+
+
+def objective(out, target, x, camera):
     main = loss(out, target[:, :14], "mdadist")
     with torch.no_grad():
         pick = best_index(*out)
     unit = units(x)
     applied = correction(out[0].gather(1, pick) * unit)
     anchor = target[:, :1] * unit
-    mask = target[:, 14:15] > 0.5
-    grad = gradient(applied - anchor, mask)
-    z = target[:, 15:16] + target[:, 16:17]
-    normal = normal_loss(z + applied, z + anchor, mask, target[:, 17:19, :1, :1])
+    z = target[:, 15:16].float() + target[:, 16:17].float()
+    truth = target[:, 17:18].float() + target[:, 18:19].float()
+    gt, rays, scales = surface_geometry(truth, target[:, 19:20] > 0.5, camera)
+    grad = gradient(applied - anchor, scales)
+    normal = _normal_loss(z + applied, gt, rays, scales)
     return (
         main + GRAD_WEIGHT * grad + NORMAL_WEIGHT * normal,
         grad.detach(),

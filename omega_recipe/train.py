@@ -16,24 +16,25 @@ from .teacher import load_mda, teacher
 
 
 @torch.no_grad()
-def prepare(model, mda, images, gt, factor, *, dp2=False, double_edges=False):
+def prepare(model, mda, images, gt, factor, *, K=None, dp2=False, double_edges=False):
     """Clean MDA targets and a possibly degraded student input on the same grid."""
     rgb = images.float() / 255
     base, x, _ = capture(model, blur_rgb(rgb.cuda(), factor), sky=False)
     mix, decoded = teacher(mda, rgb, native=dp2 or rgb.shape[-2:] != (336, 512))
-    target, _ = labels(base, x, mix, decoded, gt.cuda(), len(gt))
+    depth = gt.cuda() if gt is not None else None
+    target, _, camera = labels(base, x, mix, decoded, depth, len(images), K=K)
     weight = target[:, 1:2]
     if not weight.sum(dtype=torch.float32) > 0:
         raise ValueError("No supervised pixels after registration and support checks")
     if double_edges:
         # Before scaling, valid edge weights are [0.5,1] and interiors [0.11,0.22].
         weight.mul_(1 + (weight > 0.35).to(weight.dtype))
-    return x, target.float()
+    return x, target.float(), camera
 
 
 def clips(root):
     while True:
-        yield from iter_clips(root)
+        yield from iter_clips(root, with_k=True)
 
 
 def save_head(head, destination, backbone):
@@ -90,12 +91,15 @@ def main():
     stream = clips(args.data)
     for step in range(1, stop + 1):
         factor = rng.choices((1, 2, 4), weights=(5, 2, 3))[0]
-        x, y = prepare(model, mda, *next(stream), factor, dp2=dp2,
-                       double_edges=dp2 and not args.dp2_warmup)
+        images, gt, K = next(stream)
+        x, y, camera = prepare(
+            model, mda, images, gt, factor, K=K, dp2=dp2,
+            double_edges=dp2 and not args.dp2_warmup,
+        )
         optimizer.zero_grad(set_to_none=True)
         with torch.autocast("cuda", dtype=torch.bfloat16):
             out = head(x)
-        loss, grad, normal = objective(out, y, x)
+        loss, grad, normal = objective(out, y, x, camera)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(head.parameters(), 1.0, error_if_nonfinite=True)
         optimizer.step()
@@ -105,7 +109,7 @@ def main():
                   f"gradient={grad.item():.5f} normal={normal.item():.5f}", flush=True)
         if step % args.save_every == 0 or step == stop:
             save_head(head, args.output / f"step-{step}.safetensors", args.backbone)
-        del x, y, out, loss
+        del x, y, camera, out, loss
     save_head(head, args.output / "last.safetensors", args.backbone)
 
 
