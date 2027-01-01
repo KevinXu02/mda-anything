@@ -45,6 +45,8 @@ def depth_features(z, conf, f, rgb):
 @torch.no_grad()
 def capture(model, rgb, *, sky=False, depth=True):
     """Return internal readout inputs, dense features and untouched native output."""
+    if hasattr(model, "_mda_attachment"):
+        raise ValueError("Use the attached model directly or call mda_anything.detach first.")
     if model.training or rgb.ndim != 4 or rgb.shape[1] != 3:
         raise ValueError("Expected a frozen model and [N,3,H,W] images.")
     if sky or not depth:

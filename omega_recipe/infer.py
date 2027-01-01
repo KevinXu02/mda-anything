@@ -32,6 +32,11 @@ def predict_native(model, head, rgb):
     """Refine one [N,3,H,W] RGB clip and preserve the upstream output contract."""
     base, x, native = capture(model, rgb)
     depth = decode(base, x, head(x))["depth"]
+    return replace_depth(native, depth, rgb.shape[-2:])
+
+
+def replace_depth(native, depth, size):
+    """Preserve the upstream output type and related depth fields."""
     if not isinstance(native, dict):
         # LoopMapOutput holds its endpoint as [1,N,H,W].
         return replace(native, depth=depth[..., 0].to(native.depth.dtype))
@@ -39,7 +44,7 @@ def predict_native(model, head, rgb):
     if "inverse_depth" in native:
         # DP2 reports focal-normalized inverse depth. Restore unbounded sky
         # after removing readout padding, using the original image width.
-        h, w = rgb.shape[-2:]
+        h, w = size
         z = depth[0, :, :h, :w, 0].to(native["depth"].dtype)
         z = torch.where(torch.isinf(native["depth"]), native["depth"], z)
         result["depth"] = z

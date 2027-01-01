@@ -42,15 +42,20 @@ def load(path, device):
 def capture_dp2(model, rgb, sky=False, depth=True, focal=None):
     from depth_pro_2.model import _normalization
 
+    if sky or not depth:
+        raise ValueError("This package supports only the depth readout.")
+    mean, std = _normalization(rgb.device)
+    return capture_normalized(model, model.infer, (rgb - mean) / std, rgb, focal)
+
+
+@torch.no_grad()
+def capture_normalized(model, infer, normalized, rgb, focal):
+    """Capture H+ features while passing the exact upstream input to infer."""
     n, _, h, w = rgb.shape
     assert not model.training
     pad = (0, -w % 16, 0, -h % 16)
     h, w = h + pad[3], w + pad[1]
-    mean, std = _normalization(rgb.device)
-    normalized = (rgb - mean) / std
     features = []
-    if sky or not depth:
-        raise ValueError("This package supports only the depth readout.")
 
     def local(_, args):
         # Final native decoder feature, pooled from half to quarter resolution.
@@ -59,9 +64,11 @@ def capture_dp2(model, rgb, sky=False, depth=True, focal=None):
 
     hook = model.head.register_forward_pre_hook(local)
     try:
-        prediction = model.infer(normalized, f_px=focal)
+        prediction = infer(normalized, f_px=focal)
     finally:
         hook.remove()
+    if prediction["depth"] is None:
+        raise ValueError("Depth Pro 2 requires a focal estimate or f_px for depth refinement.")
     raw = prediction["depth"].float()
     focal = prediction["focallength_px"].float()
     # Infinite sky is a valid native prediction. Use one finite endpoint for

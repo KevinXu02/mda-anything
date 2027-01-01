@@ -4,7 +4,7 @@ Start from a released head and tune it on your own RGB-D clips. The frozen stude
 
 ## Set up
 
-Install the dependencies and original weights for your chosen student as described in [INFERENCE.md](INFERENCE.md). Training also needs a CUDA GPU with BF16 support and enough memory to hold both the backbone and MDA. Install the runtime dependencies of the [MDA checkout](https://github.com/biansy000/MDA/tree/69334f6551584c2765e6e5c58d1fdb3c4fe42ca3). Download its original [LogL2 checkpoint](https://huggingface.co/sy000/MDA) separately. Follow its terms of use. The training loader verifies the checkpoint SHA-256 before calling the upstream loader.
+Install the dependencies and original weights for your chosen student as described in [INFERENCE.md](INFERENCE.md). Training also needs a CUDA GPU with BF16 support and enough memory to hold both the backbone and MDA. Install the runtime dependencies of the [MDA checkout](https://github.com/biansy000/MDA/tree/69334f6551584c2765e6e5c58d1fdb3c4fe42ca3). Download its original [LogL2 checkpoint](https://huggingface.co/sy000/MDA) separately. Follow its terms of use.
 
 Run these commands from this repository's root. Replace the two local weight paths with the actual paths on your machine.
 

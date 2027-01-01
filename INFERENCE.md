@@ -1,6 +1,72 @@
 # Predict depth on your own images
 
-Install the repository dependencies and the upstream package for **one** backbone. Use a CUDA GPU with bfloat16 support. Run from this repository's root. Put the matching trained readout in `heads/` and supply your own backbone weights. The readout needs only the selected backbone and RGB images at inference time.
+## Attach to an existing model
+
+Use Python 3.11+ and a CUDA GPU with bfloat16 support. If your model already runs, install the add-on from this checkout with `python -m pip install .`. In a fresh environment with CUDA PyTorch, choose **one** of the commands below to install the add-on with the upstream package we tested.
+
+```bash
+python -m pip install ".[loopmap]"
+python -m pip install ".[omega]"
+python -m pip install ".[dp2]"
+```
+
+Load the original weights as usual. Move the model to its final device and put it in evaluation mode before attaching. Pass one scene at a time. The first call downloads a small head to the Hugging Face cache. To use a local file, pass `checkpoint="heads/loopmap.safetensors"` or the equivalent for your model.
+
+### LoopMap
+
+Sign in with `hf auth login` after accepting the original model’s terms. Put overlapping photos of a scene in `frames/`.
+
+```python
+from pathlib import Path
+from loopmap import LoopMapper, load_images
+from mda_anything import attach, detach
+
+mapper = LoopMapper.from_pretrained("facebook/loopmap", device="cuda")
+images = load_images(sorted(Path("frames").glob("*.jpg")))
+attach(mapper)
+scene = mapper.loop(images).primary
+print(scene.depth.shape, scene.points.shape)
+detach(mapper)
+```
+
+You can also attach directly to a loaded `LoopMap` network. The depth correction runs before the mapper computes 3D points.
+
+### VGGT-Omega
+
+Use the 1B 416 reproduction model with its original preprocessing. With the loaded model and input images from the [official example](https://github.com/facebookresearch/vggt-omega), add the following lines.
+
+```python
+import torch
+from mda_anything import attach
+
+attach(model)
+with torch.inference_mode():
+    prediction = model(images)
+depth, confidence = prediction["depth"], prediction["depth_conf"]
+```
+
+The original confidence values remain unchanged. Their calibration can change when depth changes.
+
+### Depth Pro 2 H+
+
+```python
+from depth_pro_2 import create_model_and_transforms, load_rgb
+from mda_anything import attach
+
+model, transform = create_model_and_transforms("depthpro2-h")
+attach(model)
+image, f_px = load_rgb("photo.jpg")
+prediction = model.infer(transform(image), f_px=f_px)
+depth = prediction["depth"]
+```
+
+Use `infer` with one image or a clip and a focal estimate. The add-on leaves `forward`, streaming and `infer_video` unchanged.
+
+### Scope
+
+The add-on modifies only the loaded instance. It leaves backbone parameters and saved weights unchanged. Call `detach(model)` before switching heads, moving devices, training, or using the explicit recipe functions below. Use ordinary single-device inference. Distributed, compiled and accelerated variants have not been validated.
+
+## Tested models and weights
 
 | Backbone | Upstream source revision used here | Required upstream weights | Matching readout |
 | --- | --- | --- | --- |
@@ -9,6 +75,14 @@ Install the repository dependencies and the upstream package for **one** backbon
 | Depth Pro 2 H+ | [apple-aiml-research/ml-depth-pro-2](https://github.com/apple-aiml-research/ml-depth-pro-2/tree/7f78bb34cf2ff725ba8a3bfafc6708b778b9ca1e) | [DepthPro2](https://huggingface.co/apple/DepthPro2) directory containing `H/config.json`, `H/model.safetensors` and `focal/model.safetensors` | `heads/dp2.safetensors` |
 
 Check the [license notices](licenses/) and obtain access to the upstream weights separately. All three readouts share a parameter layout. The CLI checks the `backbone` tag in a safetensors readout against `--backbone` before loading the model. For local checkpoints without this tag, verify the pairing yourself.
+
+## Download heads for the command line
+
+The CLI uses explicit files. Run this from your working directory, listing only the models you need.
+
+```bash
+python -m omega_recipe.download omega loopmap dp2
+```
 
 ## Run one example
 

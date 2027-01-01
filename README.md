@@ -1,73 +1,85 @@
 # MDA-Anything
 
-**[Three checkpoints on Hugging Face](https://huggingface.co/KevinXu02/four-depth-heads)** · [Inference](INFERENCE.md) · [Training](TRAINING.md) · [Data](DATA.md) · [Results and latency](RESULTS.md) · [Agent guide](AGENTS.md)
+**TL;DR** We distilled [MDA](https://biansy000.github.io/mda-site/) to make other depth models flying-point free (almost).
 
-At an object boundary, a depth estimate can land in empty space between a chair and the wall behind it. This project adds a small trainable module to a frozen depth model. It predicts four possible depths, estimates how likely and how spread out each one is, then chooses the candidate where the combined density is highest. Every pixel keeps a depth.
+[Interactive comparisons and blog](https://kevinxu02.github.io/blog/four-depth-heads/) · [Weights](https://huggingface.co/KevinXu02/four-depth-heads) · [Inference](INFERENCE.md) · [Training](TRAINING.md) · [Results](RESULTS.md)
 
-Each head has **664,000 parameters**. You need one head, the matching upstream model and RGB images. MDA and reference depth are used only for training.
+## Try it with your coding agent
 
-| Backbone | Head | Step | Boundary points between surfaces, before → after |
-| --- | --- | ---: | ---: |
-| [VGGT-Omega 1B 416 reproduction](https://huggingface.co/facebook/VGGT-Omega) | `omega` | 6,048 | 22.00% → 9.44% |
-| [LoopMap](https://huggingface.co/facebook/loopmap) | `loopmap` | 11,520 | 8.00% → 3.24% |
-| [Depth Pro 2 H+](https://huggingface.co/apple/DepthPro2) | `dp2` | 7,000 | 16.13% → 13.38% |
+MDA-Anything is an **agent-native codebase**. Replace `[MODEL]` with the model you use and paste this prompt into your agent.
 
-The table compares each head with its frozen model on sharp inputs from 27 ScanNet++ v2 scenes. DP2 uses a higher inference resolution on both sides. These scenes were reused during development. A point on the wrong surface can still pass this metric. [Results](RESULTS.md) also reports 3D boundary error, relative depth error, confidence filtering and runtime.
-
-## Inference time
-
-Median milliseconds per 512 × 336 RGB image on one RTX PRO 6000 Blackwell Server Edition. Each pair uses the same GPU-resident input and 30 trials. The DP2 timing here uses the native grid. [Full protocol, 16-frame clips and higher resolution](RESULTS.md#latency).
-
-| Model | Native | With head | Extra |
-| --- | ---: | ---: | ---: |
-| VGGT-Omega | 23.76 | 24.92 | +1.15 |
-| LoopMap | 61.06 | 62.27 | +1.21 |
-| Depth Pro 2 H+ | 18.63 | 19.96 | +1.33 |
-
-## Try one image
-
-Use Python 3.11 or newer and a CUDA GPU with bfloat16 support. Install a compatible CUDA build of PyTorch and torchvision first. The tested environment used Python 3.12 and PyTorch 2.11.0 with CUDA 12.8. From this repository's root, install the recipe and one upstream package. For example, to use LoopMap:
-
-```bash
-python -m pip install -e .
-git clone https://github.com/facebookresearch/loopmap.git ../loopmap
-git -C ../loopmap checkout c9000a8307def5920f118fdb3dc70438f164d3f6
-python -m pip install ../loopmap
-python -m omega_recipe.download loopmap
+```text
+I want a flying-point-free version of [MODEL].
+Use https://github.com/KevinXu02/mda-anything and read AGENTS.md.
+If a trained head exists, run it on my images and show me the original
+and refined depths side by side. Otherwise, adapt the training recipe
+to my model and tell me what data and compute it needs.
 ```
 
-Obtain the [original LoopMap weights](https://huggingface.co/facebook/loopmap) under their own terms. Supply their location and a local image.
+We provide trained heads for [VGGT-Omega](https://github.com/facebookresearch/vggt-omega), [LoopMap](https://github.com/facebookresearch/loopmap) and [Depth Pro 2 H+](https://github.com/apple-aiml-research/ml-depth-pro-2). Each requires the matching original model. **A new model needs its own head.**
+
+## Add it to an existing model
+
+Install the add-on in the Python environment where you already run your model.
 
 ```bash
-python -m omega_recipe.infer --backbone loopmap \
-  --weights models/loopmap/model.safetensors --head heads/loopmap.safetensors \
-  --input photo.jpg --size 336 512 --output result.npz
+python -m pip install git+https://github.com/KevinXu02/mda-anything.git
+```
+
+After loading the model on your GPU in evaluation mode, add one call.
+
+```python
+from mda_anything import attach, detach
+
+attach(model)
+```
+
+Keep your usual inference call. The first time you attach the add-on, it downloads the matching head from Hugging Face. You can call `detach(model)` to restore the original behavior.
+
+| Model | Attach | Keep using |
+| --- | --- | --- |
+| VGGT-Omega 1B 416 | `attach(model)` | `model(images)` |
+| LoopMap | `attach(mapper)` | `mapper.loop(images)` |
+| Depth Pro 2 H+ | `attach(model)` | `model.infer(transform(image), f_px=f_px)` |
+
+### Starting from scratch with LoopMap
+
+Start with Python 3.11+ and CUDA PyTorch. Request access to [facebook/loopmap](https://huggingface.co/facebook/loopmap), then install both packages and sign in.
+
+```bash
+python -m pip install "mda-anything[loopmap] @ git+https://github.com/KevinXu02/mda-anything.git"
+hf auth login
 ```
 
 ```python
-import numpy as np
+from pathlib import Path
+from loopmap import LoopMapper, load_images
+from mda_anything import attach
 
-with np.load("result.npz", allow_pickle=False) as result:
-    before = result["raw_depth"][0]
-    after = result["depth"][0]
-    print(before.shape, after.shape)
+mapper = LoopMapper.from_pretrained("facebook/loopmap", device="cuda")
+attach(mapper)
+images = load_images(sorted(Path("frames").glob("*.jpg")))
+scene = mapper.loop(images).primary
+print(scene.depth.shape, scene.points.shape)
 ```
 
-See [inference examples](INFERENCE.md) for Omega, DP2, ordered clips and the output format. Download all three readouts with `python -m omega_recipe.download omega loopmap dp2`. The downloader pins a Hub revision and verifies each file against [SHA256SUMS](SHA256SUMS).
+[Other models, local weights and the command line](INFERENCE.md)
 
-## Keep an existing downstream reader
+## Why distill a distribution?
 
-Use [predict_native](INFERENCE.md#keep-the-upstream-output-format) for a single RGB clip at input resolution. The wrapper returns the original data structure with the refined depth. VGGT-Omega retains its original `depth_conf`, camera predictions and images. LoopMap retains its output dataclass and adaptive stopping metadata. DP2 retains the focal length and updates normalized inverse depth to agree with the new depth. Neither LoopMap nor DP2 provides a trained per-pixel depth confidence map. The four component weights describe alternatives within one pixel.
+At the edge of a bird’s beak, one pixel can contain both the bird and the water behind it. A depth estimate halfway between them puts a 3D point in empty space. That’s a flying point.
 
-## Train on your data
+A standard depth label gives us one distance. MDA predicts several plausible depths and how likely each one is. Distilling only its most likely depth would throw away the ambiguity we want to learn.
 
-```bash
-python -m omega_recipe.sample_data demo examples/clips
-python -m omega_recipe.sample_data check examples/clips
-python -m unittest discover -s tests
-```
+We freeze the original model and train a **0.66M-parameter head** to predict four possible corrections to its depth. We sample from MDA’s distribution and use ground truth to keep the candidates close to real surfaces. At inference, we score all four candidates under the combined distribution and choose the highest-scoring one. The model runs without MDA.
 
-The example generates two local clips with a thin foreground bar and a depth discontinuity. Replace these with your own [RGB-D clips](DATA.md) and follow the [training guide](TRAINING.md). The portable trainer uses one clip per update and implements the final losses and transfer rules. It omits the distributed training cache, intermediate checkpoints and original data manifests. A run on the sample clips tests the pipeline only.
+## What to expect
+
+The final fine-tuning runs took **45–65 minutes per model**, excluding data preparation and earlier training. The heads reduce flying points, but a thin object can still disappear or flicker when the model switches between surfaces. [See the comparisons](https://kevinxu02.github.io/blog/four-depth-heads/#hero) and [measurements, including latency](RESULTS.md).
+
+The add-on keeps the original output format. VGGT-Omega keeps its camera and confidence predictions. LoopMap builds 3D points from the refined depth. Depth Pro 2 keeps its focal length and updates inverse depth.
+
+For a new model, start with the [agent guide](AGENTS.md), [sample RGB-D loader](DATA.md) and [training recipe](TRAINING.md).
 
 ## Terms and credits
 

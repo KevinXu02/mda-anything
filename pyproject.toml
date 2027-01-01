@@ -3,13 +3,18 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "four-depth-heads"
-version = "0.1.0"
-description = "Four-candidate depth readouts for frozen scene reconstruction models"
+name = "mda-anything"
+version = "0.2.0"
+description = "An inference add-on for VGGT-Omega, LoopMap and Depth Pro 2"
 requires-python = ">=3.11"
 license = {file = "LICENSE"}
 readme = "README.md"
 dependencies = ["torch>=2.5", "numpy>=1.26", "Pillow>=10", "safetensors>=0.4", "huggingface_hub>=0.30"]
 
+[project.optional-dependencies]
+loopmap = ["loopmap @ git+https://github.com/facebookresearch/loopmap.git@c9000a8307def5920f118fdb3dc70438f164d3f6"]
+omega = ["vggt-omega @ git+https://github.com/facebookresearch/vggt-omega.git@de91b8b96c32f5152aef61e2c75368120aaff705"]
+dp2 = ["depth-pro-2 @ git+https://github.com/apple-aiml-research/ml-depth-pro-2.git@7f78bb34cf2ff725ba8a3bfafc6708b778b9ca1e"]
+
 [tool.setuptools]
-packages = ["omega_recipe"]
+packages = ["mda_anything", "omega_recipe"]
