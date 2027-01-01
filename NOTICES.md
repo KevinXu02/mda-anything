@@ -1,6 +1,6 @@
 # Research materials and attribution
 
-The authors of Four Depth Heads release their original recipe code under Apache-2.0. This code license grants no rights to the trained heads, third-party software, pretrained models or datasets. The accompanying license copies belong to their respective owners. Obtain each upstream model through its official access process. Use the heads for noncommercial scientific research only, subject to the following terms. No upstream backbone, teacher checkpoint, training image or depth label is distributed here.
+The authors of MDA-Anything release their original recipe code under Apache-2.0. This code license grants no rights to the trained heads, third-party software, pretrained models or datasets. The accompanying license copies belong to their respective owners. Obtain each upstream model through its official access process. Use the heads for noncommercial scientific research only, subject to the following terms. No upstream backbone, teacher checkpoint, training image or depth label is distributed here.
 
 ## Checkpoints
 

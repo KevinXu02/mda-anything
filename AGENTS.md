@@ -1,4 +1,4 @@
-# Working with Four Depth Heads
+# Working with MDA-Anything
 
 Read [README.md](README.md) for the three supported checkpoints. Use [INFERENCE.md](INFERENCE.md) for model revisions, [DATA.md](DATA.md) for the clip format and [TRAINING.md](TRAINING.md) for the loss and schedule. Commands below assume the repository root.
 

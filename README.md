@@ -1,4 +1,4 @@
-# Four Depth Heads
+# MDA-Anything
 
 **[Three checkpoints on Hugging Face](https://huggingface.co/KevinXu02/four-depth-heads)** · [Inference](INFERENCE.md) · [Training](TRAINING.md) · [Data](DATA.md) · [Results and latency](RESULTS.md) · [Agent guide](AGENTS.md)
 
